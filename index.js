@@ -30,7 +30,7 @@ const CMD_REACTIONS = {
     raise: "⬆️",        // رفع
     lower: "⬇️",        // تنقيص
     zero: "0️⃣",         // صفر
-    refresh: "♻️",      // جدد
+    resetAll: "🔄",     // تصفير الكل
     emoji: "🎨",        // ايموجي
     suffix: "🏷️",       // رمز
     clearEmoji: "🧹",   // شيل ايموجي
@@ -880,7 +880,7 @@ async function startBot() {
 
                         if (cmd === "مساعدة") {
                             await reactToCommand(msg, "help");
-                            await sock.sendMessage(targetUser, { text: "👋 *الأوامر المتاحة:*\n- ساعة (لمعرفة ساعات وأيام العمل الحالية)\n- صفر ساعة (لتصفير عداد الساعات)\n- ايموجي [اسم القناة]\n- رمز [اسم القناة]\n- شيل ايموجي [اسم القناة]\n- حول [اسم القناة]\n- فك تحويل [اسم القناة]\n- رصد\n- زيد قناة\n- شيل قناة\n- فرمل [اسم القناة]\n- شغل [اسم القناة]\n- حد [اسم القناة] [الرقم]\n- امنع [اسم القناة]\n- اسمح [اسم القناة]\n- رفع [اسم القناة] [الرقم]\n- تنقيص [اسم القناة] [الرقم]\n- صفر [اسم القناة]\n- جدد" });
+                            await sock.sendMessage(targetUser, { text: "👋 *الأوامر المتاحة:*\n- ساعة (لمعرفة ساعات وأيام العمل الحالية)\n- صفر ساعة (لتصفير عداد الساعات)\n- ايموجي [اسم القناة]\n- رمز [اسم القناة]\n- شيل ايموجي [اسم القناة]\n- حول [اسم القناة]\n- فك تحويل [اسم القناة]\n- رصد\n- زيد قناة\n- شيل قناة\n- فرمل [اسم القناة]\n- شغل [اسم القناة]\n- حد [اسم القناة] [الرقم]\n- امنع [اسم القناة]\n- اسمح [اسم القناة]\n- رفع [اسم القناة] [الرقم]\n- تنقيص [اسم القناة] [الرقم]\n- صفر [اسم القناة]\n- تصفير الكل" });
                             continue;
                         }
 
@@ -1040,29 +1040,13 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd === "جدد") {
-                            await reactToCommand(msg, "refresh");
-                            loadChannels();
-                            cleanSessionJunk();
-                            await sock.sendMessage(targetUser, { text: "⚡ *تم تحديث البيانات وتنظيف المخلفات وإنعاش البوت بنجاح! إليك النسخ الاحتياطية:* " });
-
-                            if (fs.existsSync(CHANNELS_FILE)) {
-                                await sock.sendMessage(targetUser, {
-                                    document: fs.readFileSync(CHANNELS_FILE),
-                                    mimetype: 'application/json',
-                                    fileName: 'channels.json',
-                                    caption: '📊 ملف الإحصائيات (channels.json)'
-                                });
+                        if (cmd === "تصفير الكل") {
+                            await reactToCommand(msg, "resetAll");
+                            for (let ch of CHANNELS_CONFIG) {
+                                ch.count = 0;
                             }
-
-                            if (fs.existsSync('./index.js')) {
-                                await sock.sendMessage(targetUser, {
-                                    document: fs.readFileSync('./index.js'),
-                                    mimetype: 'text/javascript',
-                                    fileName: 'index.js',
-                                    caption: '🤖 ملف البوت الرئيسي (index.js)'
-                                });
-                            }
+                            saveChannels(true);
+                            await sock.sendMessage(targetUser, { text: `🔄 *تم تصفير عدادات المنشورات المرصودة لجميع القنوات بنجاح!*` });
                             continue;
                         }
 
