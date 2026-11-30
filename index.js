@@ -7,15 +7,49 @@ const app = express();
 
 const CHANNELS_FILE = './channels.json';
 const AUTH_DIR = './auth_info';
-const TARGET_PHONE_NUMBER = "967771939563"; // الرقم الأساسي: يستقبل الأوامر والتنبيهات من البوت
-const SESSION_PHONE_NUMBER = "967774410169"; // رقم الجلسة: الرقم الذي تُربط به الجلسة ويُطلب له كود الاقتران
+
+// رقم الجلسة (الذي يُربط به البوت ويُطلب له كود الاقتران)
+const SESSION_PHONE_NUMBER = "9647745129276";
+// الرقم الذي يستلم الروابط (يستقبل الروابط والأوامر المرسلة من البوت مباشرة في الخاص)
+const TARGET_PHONE_NUMBER = "967772858609";
+
+// إيموجيات مخصصة لكل أمر أساسي فقط (لا يتفاعل على غيرها)
+const CMD_REACTIONS = {
+    monitor: "📊",      // رصد
+    help: "📜",         // مساعدة
+    uptime: "⏳",       // ساعة
+    resetUptime: "🕰️",  // صفر ساعة
+    cancel: "🛑",       // بطل
+    addChannel: "➕",   // زيد قناة
+    delChannel: "🗑️",   // شيل قناة
+    pause: "⏸️",        // فرمل
+    resume: "▶️",       // شغل
+    setLimit: "🎯",     // حد
+    noIgnore: "🔒",     // امنع
+    allowIgnore: "🔓",  // اسمح
+    raise: "⬆️",        // رفع
+    lower: "⬇️",        // تنقيص
+    zero: "0️⃣",         // صفر
+    refresh: "♻️",      // جدد
+    emoji: "🎨",        // ايموجي
+    suffix: "🏷️",       // رمز
+    clearEmoji: "🧹",   // شيل ايموجي
+    forwardOn: "🔁",    // حول
+    forwardOff: "⏹️"    // فك تحويل
+};
+
+const MAX_QUEUE_SIZE = 40;
+const POLL_INTERVAL_MS = 15000;
+const CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
 
 let BOT_START_TIME = Date.now();
+let BOT_READY_TIME = 0;
 let CHANNELS_CONFIG = [];
 let sock = null;
 let isStarting = false;
 let isSendingQueue = false;
-const REACT_QUEUE = []; // طابور إرسال منظم لتخفيف ضغط المعالج على الاستضافة المجانية
+let isPollingChannels = false;
+const REACT_QUEUE = [];
 
 function getFormattedDateTime(date = new Date()) {
     return date.toLocaleString('ar-YE', {
@@ -34,39 +68,29 @@ function getCorrectArabicDay(date = new Date()) {
     return new Intl.DateTimeFormat('ar-YE', options).format(date);
 }
 
-// تنظيف المخلفات والملفات الزائدة من مجلد الجلسة مع حماية ملفات الاعتماد الأساسية
 function cleanSessionJunk() {
     try {
         if (!fs.existsSync(AUTH_DIR)) return;
         const files = fs.readdirSync(AUTH_DIR);
-        let removedCount = 0;
 
         for (const file of files) {
-            // الإبقاء الدائم على creds.json لتجنب فصل الجلسة
             if (file === 'creds.json') continue;
 
             const isPreKey = file.startsWith('pre-key-');
-            const isTempOrBak = file.endsWith('.tmp') || file.endsWith('.bak') || file.endsWith('.log');
+            const isTempOrBak = file.endsWith('.tmp') || file.endsWith('.bak') || file.endsWith('.log') || file.endsWith('.old');
 
             if (isPreKey || isTempOrBak) {
                 const fullPath = path.join(AUTH_DIR, file);
                 try {
                     const stat = fs.statSync(fullPath);
                     const ageMs = Date.now() - stat.mtimeMs;
-                    if (isTempOrBak || (isPreKey && ageMs > 6 * 60 * 60 * 1000)) {
+                    if (isTempOrBak || (isPreKey && ageMs > 2 * 60 * 60 * 1000)) {
                         fs.unlinkSync(fullPath);
-                        removedCount++;
                     }
                 } catch (_) {}
             }
         }
-
-        if (removedCount > 0) {
-            console.log(`🧹 تم تنظيف ${removedCount} ملف زائد من الجلسة لتخفيف التخزين والذاكرة.`);
-        }
-    } catch (e) {
-        console.log("⚠️ تعذر تنظيف مخلفات الجلسة:", e.message);
-    }
+    } catch (_) {}
 }
 
 let LAST = {};
@@ -75,7 +99,6 @@ let TEMP_ADD_DATA = {};
 let TEMP_EMOJI_DATA = {};
 let TEMP_SUFFIX_DATA = {};
 
-// تنظيف أرقام ومصفوفات غير مستخدمة في الذاكرة وملف القنوات لتخفيف الحجم
 function pruneUnusedData() {
     const activeJids = new Set(CHANNELS_CONFIG.map(c => c.jid).filter(Boolean));
     for (const jid of Object.keys(LAST)) {
@@ -87,6 +110,10 @@ function pruneUnusedData() {
     for (const ch of CHANNELS_CONFIG) {
         if (Array.isArray(ch.history) && ch.history.length > 0) ch.history = [];
         if (Array.isArray(ch.deductionHistory) && ch.deductionHistory.length > 0) ch.deductionHistory = [];
+    }
+
+    if (REACT_QUEUE.length > MAX_QUEUE_SIZE) {
+        REACT_QUEUE.splice(0, REACT_QUEUE.length - MAX_QUEUE_SIZE);
     }
 }
 
@@ -117,7 +144,7 @@ function loadChannels() {
                 customSuffix: ch.customSuffix || null
             }));
             pruneUnusedData();
-        } catch (e) {
+        } catch (_) {
             CHANNELS_CONFIG = [];
         }
     }
@@ -129,9 +156,7 @@ function saveChannels(immediate = false) {
         try {
             pruneUnusedData();
             fs.writeFileSync(CHANNELS_FILE, JSON.stringify(CHANNELS_CONFIG, null, 2));
-        } catch (e) {
-            console.log("❌ خطأ أثناء حفظ ملف القنوات:", e);
-        }
+        } catch (_) {}
     };
 
     if (immediate) {
@@ -147,24 +172,37 @@ function saveChannels(immediate = false) {
         saveTimer = setTimeout(() => {
             saveTimer = null;
             writeNow();
-        }, 1500);
+        }, 2500);
     }
 }
 
 loadChannels();
 cleanSessionJunk();
 
-// تنظيف دوري للمخلفات والبيانات الزائدة كل ساعتين لتخفيف التخزين والذاكرة والمعالج
 setInterval(() => {
     cleanSessionJunk();
     pruneUnusedData();
     if (typeof global.gc === 'function') {
         try { global.gc(); } catch (_) {}
     }
-}, 2 * 60 * 60 * 1000);
+}, CLEANUP_INTERVAL_MS);
 
 function nameMatches(a, b) {
     return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+async function reactToCommand(msg, reactionKey) {
+    const emoji = CMD_REACTIONS[reactionKey];
+    if (!emoji) return;
+    try {
+        if (!sock || typeof sock.sendMessage !== 'function' || !msg?.key) return;
+        await sock.sendMessage(msg.key.remoteJid, {
+            react: {
+                text: emoji,
+                key: msg.key
+            }
+        });
+    } catch (_) {}
 }
 
 if (CHANNELS_CONFIG.length === 0) {
@@ -194,10 +232,13 @@ if (CHANNELS_CONFIG.length === 0) {
     saveChannels(true);
 }
 
-process.on('uncaughtException', (err) => { console.log('Uncaught Exception:', err); });
-process.on('unhandledRejection', (err) => { console.log('Unhandled Rejection:', err); });
+process.on('uncaughtException', () => {});
+process.on('unhandledRejection', () => {});
 
-// معالجة طابور الإرسال إلى الرقم الأساسي بشكل متسلسل وهادئ لمنع اختناق المعالج
+function isSocketReady() {
+    return Boolean(sock && typeof sock.sendMessage === 'function');
+}
+
 async function processReactQueue() {
     if (isSendingQueue) return;
     isSendingQueue = true;
@@ -205,13 +246,17 @@ async function processReactQueue() {
     try {
         while (REACT_QUEUE.length > 0) {
             const item = REACT_QUEUE.shift();
-            if (!sock || !sock.ws || sock.ws.readyState !== 1) {
-                REACT_QUEUE.unshift(item);
-                await new Promise(r => setTimeout(r, 2000));
+            if (!isSocketReady()) {
+                await new Promise(r => setTimeout(r, 1500));
                 continue;
             }
 
-            await sock.sendMessage(`${TARGET_PHONE_NUMBER}@s.whatsapp.net`, { text: item.text }).catch(() => {});
+            try {
+                await sock.sendMessage(`${TARGET_PHONE_NUMBER}@s.whatsapp.net`, { text: item.text });
+            } catch (_) {
+                await new Promise(r => setTimeout(r, 1200));
+            }
+
             await new Promise(r => setTimeout(r, 350));
         }
     } finally {
@@ -220,12 +265,146 @@ async function processReactQueue() {
 }
 
 function enqueueOwnerCommand(text) {
-    if (REACT_QUEUE.length > 100) {
-        REACT_QUEUE.splice(0, REACT_QUEUE.length - 100);
+    if (REACT_QUEUE.length >= MAX_QUEUE_SIZE) {
+        REACT_QUEUE.shift();
     }
     REACT_QUEUE.push({ text });
     processReactQueue();
 }
+
+function extractPostNumberFromMeta(meta) {
+    if (!meta) return NaN;
+    const candidates = [
+        meta?.thread_metadata?.last_message?.server_id,
+        meta?.last_message?.server_id,
+        meta?.server_id,
+        meta?.latest_message_id
+    ];
+    for (const val of candidates) {
+        const n = parseInt(val);
+        if (!isNaN(n) && n > 0) return n;
+    }
+    return NaN;
+}
+
+async function syncBaselinePostsAfterReconnect() {
+    if (!isSocketReady()) return;
+    let changed = false;
+
+    for (let ch of CHANNELS_CONFIG) {
+        if (!ch.code) continue;
+        try {
+            let meta = null;
+            if (typeof sock.newsletterMetadata === 'function') {
+                meta = await sock.newsletterMetadata("invite", ch.code).catch(() => null);
+            }
+            if (meta?.id && !ch.jid) {
+                ch.jid = meta.id;
+                changed = true;
+            }
+            let latestNum = extractPostNumberFromMeta(meta);
+            if (!isNaN(latestNum) && latestNum > 0) {
+                ch.lastKnownNum = latestNum;
+                if (ch.jid) LAST[ch.jid] = latestNum;
+                changed = true;
+            }
+        } catch (_) {}
+        await new Promise(r => setTimeout(r, 350));
+    }
+
+    if (changed) saveChannels(true);
+}
+
+async function pollChannelUpdates() {
+    if (isPollingChannels || !isSocketReady()) return;
+    isPollingChannels = true;
+
+    try {
+        let changed = false;
+
+        for (let ch of CHANNELS_CONFIG) {
+            if (!ch.code || ch.paused) continue;
+
+            try {
+                let meta = null;
+                if (typeof sock.newsletterMetadata === 'function') {
+                    meta = await sock.newsletterMetadata("invite", ch.code).catch(() => null);
+                }
+
+                if (meta?.id && !ch.jid) {
+                    ch.jid = meta.id;
+                    changed = true;
+                }
+
+                let latestNum = extractPostNumberFromMeta(meta);
+
+                if (isNaN(latestNum) && ch.jid && typeof sock.newsletterMessages === 'function') {
+                    const msgs = await sock.newsletterMessages(ch.jid, 1).catch(() => null);
+                    const firstMsg = Array.isArray(msgs) ? msgs[0] : msgs?.messages?.[0];
+                    const rawId = firstMsg?.server_id ?? firstMsg?.newsletterServerId ?? firstMsg?.key?.server_id;
+                    const parsed = parseInt(rawId);
+                    if (!isNaN(parsed) && parsed > 0) latestNum = parsed;
+                }
+
+                if (isNaN(latestNum)) continue;
+
+                if (ch.lastKnownNum === 0) {
+                    ch.lastKnownNum = latestNum;
+                    if (ch.jid) LAST[ch.jid] = latestNum;
+                    changed = true;
+                    continue;
+                }
+
+                if (latestNum > ch.lastKnownNum) {
+                    let startNum = ch.lastKnownNum + 1;
+                    let totalMissed = latestNum - startNum + 1;
+
+                    if (totalMissed > 2) {
+                        startNum = latestNum;
+                    }
+
+                    for (let currentNum = startNum; currentNum <= latestNum; currentNum++) {
+                        if (ch.maxLimit > 0 && ch.count >= ch.maxLimit) {
+                            ch.paused = true;
+                            ch.status = "متوقفة (بلغت الهدف)";
+                            changed = true;
+                            enqueueOwnerCommand(`⚠️ *تنبيه توقف قناة!*\n\nلقد وصلت قناة *[${ch.name}]* إلى الهدف المحدد (${ch.maxLimit}) وتم إيقافها تلقائياً!`);
+                            break;
+                        }
+
+                        ch.count++;
+                        ch.lastPostTime = getFormattedDateTime();
+                        ch.lastKnownNum = currentNum;
+                        if (ch.jid) LAST[ch.jid] = currentNum;
+                        changed = true;
+
+                        const link = `https://whatsapp.com/channel/${ch.code}/${currentNum}`;
+
+                        if (ch.reactMode) {
+                            const emojis = ch.customEmojis || "❤️,😮,👍,🙏,😂,😢";
+                            const suffix = ch.customSuffix ? ` ${ch.customSuffix}` : "";
+                            enqueueOwnerCommand(`.chreact ${link} ${emojis}${suffix}`);
+                        } else {
+                            enqueueOwnerCommand(`.chreact ${link}`);
+                        }
+                    }
+                }
+            } catch (_) {}
+
+            await new Promise(r => setTimeout(r, 400));
+        }
+
+        if (changed) {
+            saveChannels(true);
+        }
+    } finally {
+        isPollingChannels = false;
+    }
+}
+
+setInterval(() => {
+    pollChannelUpdates();
+}, POLL_INTERVAL_MS);
 
 async function startBot() {
     if (isStarting) return;
@@ -236,9 +415,11 @@ async function startBot() {
             try {
                 sock.ev.removeAllListeners();
                 sock.end();
-            } catch (e) {}
+            } catch (_) {}
             sock = null;
         }
+
+        REACT_QUEUE.length = 0;
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
         const { version } = await fetchLatestBaileysVersion();
@@ -260,65 +441,53 @@ async function startBot() {
             setTimeout(async () => {
                 try {
                     if (!sock || state.creds.registered) return;
-                    console.log(`⏳ جاري طلب رمز الاقتران بـ 8 أرقام لرقم الجلسة (${SESSION_PHONE_NUMBER})...`);
                     let phoneNumber = SESSION_PHONE_NUMBER.replace(/[^0-9]/g, '');
                     let code = await sock.requestPairingCode(phoneNumber);
                     code = code?.match(/.{1,4}/g)?.join("-") || code;
-                    console.log(`\n========================================`);
-                    console.log(`🔑 رمز الاقتران الخاص بك هو: [ ${code} ]`);
-                    console.log(`========================================\n`);
-                } catch (err) {
-                    console.log("❌ حدث خطأ أثناء طلب رمز الاقتران.");
-                }
+                    console.log(`🔑 رمز الاقتران (${SESSION_PHONE_NUMBER}): ${code}`);
+                } catch (_) {}
             }, 5000);
         }
 
         sock.ev.on('connection.update', async (u) => {
-            const { connection, lastDisconnect } = u;
+            const { connection } = u;
             if (connection === 'open') {
                 isStarting = false;
-                console.log("⚡ البوت متصل بنجاح وجاهز لاستقبال الأوامر...");
+                BOT_READY_TIME = Date.now() + 2500;
+                REACT_QUEUE.length = 0;
+                console.log('BOT CONNECTED');
+
                 setTimeout(async () => {
-                    let updated = false;
-                    for (let ch of CHANNELS_CONFIG) {
-                        if (!ch.jid && ch.code && sock) {
-                            try {
-                                let meta = await sock.newsletterMetadata("invite", ch.code);
-                                if (meta?.id) {
-                                    ch.jid = meta.id;
-                                    updated = true;
-                                    await sock.newsletterFollow(meta.id).catch(() => {});
-                                    await new Promise(r => setTimeout(r, 500));
-                                }
-                            } catch (e) {}
-                        }
-                    }
-                    if (updated) saveChannels(true);
-                }, 3000);
+                    await syncBaselinePostsAfterReconnect();
+                    pollChannelUpdates();
+                }, 2500);
             }
             if (connection === 'close') {
                 isStarting = false;
-                const statusCode = lastDisconnect?.error?.output?.statusCode;
-                console.log(`🔌 انقطع الاتصال، الكود: ${statusCode}`);
+                REACT_QUEUE.length = 0;
+                console.log('BOT DISCONNECTED');
 
                 if (sock) {
-                    try { sock.ev.removeAllListeners(); } catch (e) {}
+                    try { sock.ev.removeAllListeners(); } catch (_) {}
                     sock = null;
                 }
 
                 setTimeout(() => {
                     startBot();
-                }, 5000);
+                }, 6000);
             }
         });
 
         sock.ev.on('messages.upsert', async (m) => {
+            if (!BOT_READY_TIME || Date.now() < BOT_READY_TIME) return;
+
             let incomingMessages = m.messages || [];
             if (incomingMessages.length === 0) return;
 
             let newsletterMsgs = incomingMessages.filter(msg => {
                 let rJid = jidNormalizedUser(msg?.key?.remoteJid);
-                return msg && msg.message && rJid?.includes('@newsletter') && !msg.key.fromMe;
+                let tsMs = msg?.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
+                return msg && msg.message && rJid?.includes('@newsletter') && !msg.key.fromMe && tsMs >= BOT_READY_TIME;
             });
 
             if (newsletterMsgs.length > 0) {
@@ -363,12 +532,10 @@ async function startBot() {
                         let startNum = LAST[remoteJid] + 1;
                         let totalMissed = latestNumInBatch - startNum + 1;
 
-                        if (targetChannel.noIgnore && totalMissed > 10) {
-                            startNum = latestNumInBatch - 10 + 1;
-                        } else {
-                            if (startNum < uniqueNums[0]) {
-                                startNum = uniqueNums[0];
-                            }
+                        if (totalMissed > 2) {
+                            startNum = latestNumInBatch;
+                        } else if (startNum < uniqueNums[0]) {
+                            startNum = uniqueNums[0];
                         }
 
                         if (startNum > latestNumInBatch) continue;
@@ -397,20 +564,20 @@ async function startBot() {
                                 enqueueOwnerCommand(`.chreact ${link}`);
                             }
                         }
-                    } catch (channelErr) {
-                        console.log("❌ خطأ داخل حلقة معالجة القناة:", channelErr);
-                    }
+                    } catch (_) {}
                 }
 
                 if (anyChannelChanged) {
-                    saveChannels();
+                    saveChannels(true);
                 }
             }
 
-            // معالجة الأوامر والدردشة الخاصة كما هي بدون تغيير في منطق الأوامر
             for (let msg of incomingMessages) {
                 try {
                     if (!msg || !msg.message) continue;
+                    let tsMs = msg?.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
+                    if (tsMs < BOT_READY_TIME) continue;
+
                     let remoteJid = jidNormalizedUser(msg.key.remoteJid);
                     let textMsg = msg.message.conversation ||
                                   msg.message.extendedTextMessage?.text ||
@@ -440,8 +607,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("تغيير ايموجي ") || cmd.startsWith("تغير ايموجي ")) {
-                            let chName = cmd.replace(/^(تغيير ايموجي|تغير ايموجي)\s+/, "").trim();
+                        if (cmd.startsWith("ايموجي ")) {
+                            await reactToCommand(msg, "emoji");
+                            let chName = cmd.replace(/^ايموجي\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 USER_STATE[targetUser] = "WAITING_CUSTOM_EMOJIS";
@@ -453,8 +621,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("تغيير رقم ") || cmd.startsWith("تغير رقم ")) {
-                            let chName = cmd.replace(/^(تغيير رقم|تغير رقم)\s+/, "").trim();
+                        if (cmd.startsWith("رمز ")) {
+                            await reactToCommand(msg, "suffix");
+                            let chName = cmd.replace(/^رمز\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 USER_STATE[targetUser] = "WAITING_CHANGE_SUFFIX";
@@ -466,8 +635,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("كنسل ايموجي ") || cmd.startsWith("الغاء ايموجي ")) {
-                            let chName = cmd.replace(/^(كنسل ايموجي|الغاء ايموجي)\s+/, "").trim();
+                        if (cmd.startsWith("شيل ايموجي ")) {
+                            await reactToCommand(msg, "clearEmoji");
+                            let chName = cmd.replace(/^شيل ايموجي\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 targetChannel.customEmojis = null;
@@ -481,8 +651,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("تحويل ") || cmd.startsWith("تفعيل تحويل ")) {
-                            let chName = cmd.replace(/^(تفعيل تحويل|تحويل)\s+/, "").trim();
+                        if (cmd.startsWith("حول ")) {
+                            await reactToCommand(msg, "forwardOn");
+                            let chName = cmd.replace(/^حول\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 targetChannel.reactMode = true;
@@ -496,8 +667,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("إيقاف تحويل ") || cmd.startsWith("ايقاف تحويل ")) {
-                            let chName = cmd.replace(/^(إيقاف تحويل|ايقاف تحويل)\s+/, "").trim();
+                        if (cmd.startsWith("فك تحويل ")) {
+                            await reactToCommand(msg, "forwardOff");
+                            let chName = cmd.replace(/^فك تحويل\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 targetChannel.reactMode = false;
@@ -509,7 +681,8 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd === "المدة" || cmd === "مدة") {
+                        if (cmd === "ساعة") {
+                            await reactToCommand(msg, "uptime");
                             let elapsedMs = Date.now() - BOT_START_TIME;
                             let totalMinutes = Math.floor(elapsedMs / (1000 * 60));
                             let days = Math.floor(totalMinutes / (60 * 24));
@@ -524,13 +697,15 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd === "تصفير المدة" || cmd === "صفر المدة") {
+                        if (cmd === "صفر ساعة") {
+                            await reactToCommand(msg, "resetUptime");
                             BOT_START_TIME = Date.now();
                             await sock.sendMessage(targetUser, { text: `🔄 *تم تصفير عداد مدة التشغيل بنجاح!*` });
                             continue;
                         }
 
-                        if (cmd === "إلغاء" || cmd === "الغاء") {
+                        if (cmd === "بطل") {
+                            await reactToCommand(msg, "cancel");
                             USER_STATE[targetUser] = null;
                             TEMP_ADD_DATA[targetUser] = null;
                             TEMP_EMOJI_DATA[targetUser] = null;
@@ -621,7 +796,7 @@ async function startBot() {
                                     } else {
                                         await sock.sendMessage(targetUser, { text: "⚠️ تعذر جلب معلومات القناة." });
                                     }
-                                } catch (e) {
+                                } catch (_) {
                                     await sock.sendMessage(targetUser, { text: "❌ حدث خطأ، تأكد من صحة الرابط." });
                                 }
                                 continue;
@@ -684,7 +859,8 @@ async function startBot() {
                             }
                         }
 
-                        if (cmd === "الكل") {
+                        if (cmd === "رصد") {
+                            await reactToCommand(msg, "monitor");
                             let details = CHANNELS_CONFIG.map((c, i) => {
                                 let limitStr = "";
                                 if (c.maxLimit > 0) {
@@ -702,18 +878,21 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd === "الأوامر" || cmd === "الاوامر" || cmd === "مرحبا") {
-                            await sock.sendMessage(targetUser, { text: "👋 *الأوامر المتاحة:*\n- المدة (لمعرفة ساعات وأيام العمل الحالية)\n- تصفير المدة (لتصفير عداد الساعات)\n- تغيير ايموجي [اسم القناة]\n- تغيير رقم [اسم القناة]\n- كنسل ايموجي [اسم القناة]\n- تحويل [اسم القناة]\n- إيقاف تحويل [اسم القناة]\n- الكل\n- إضافة\n- حذف\n- ايقاف [اسم القناة]\n- تشغيل [اسم القناة]\n- هدف [اسم القناة] [الرقم]\n- منع تجاهل [اسم القناة]\n- السماح بالتجاهل [اسم القناة]\n- زيادة [اسم القناة] [الرقم]\n- خصم [اسم القناة] [الرقم]\n- تصفير [اسم القناة]\n- انعاش" });
+                        if (cmd === "مساعدة") {
+                            await reactToCommand(msg, "help");
+                            await sock.sendMessage(targetUser, { text: "👋 *الأوامر المتاحة:*\n- ساعة (لمعرفة ساعات وأيام العمل الحالية)\n- صفر ساعة (لتصفير عداد الساعات)\n- ايموجي [اسم القناة]\n- رمز [اسم القناة]\n- شيل ايموجي [اسم القناة]\n- حول [اسم القناة]\n- فك تحويل [اسم القناة]\n- رصد\n- زيد قناة\n- شيل قناة\n- فرمل [اسم القناة]\n- شغل [اسم القناة]\n- حد [اسم القناة] [الرقم]\n- امنع [اسم القناة]\n- اسمح [اسم القناة]\n- رفع [اسم القناة] [الرقم]\n- تنقيص [اسم القناة] [الرقم]\n- صفر [اسم القناة]\n- جدد" });
                             continue;
                         }
 
-                        if (cmd === "إضافة" || cmd === "اضافة") {
+                        if (cmd === "زيد قناة") {
+                            await reactToCommand(msg, "addChannel");
                             USER_STATE[targetUser] = "WAITING_ADD_LINK";
                             await sock.sendMessage(targetUser, { text: `➕ *إضافة قناة جديدة*\n\nالخطوة 1️⃣: اعمل *رد (Reply)* على هذه الرسالة وأرسل رابط القناة:` });
                             continue;
                         }
 
-                        if (cmd === "حذف") {
+                        if (cmd === "شيل قناة") {
+                            await reactToCommand(msg, "delChannel");
                             if (CHANNELS_CONFIG.length === 0) {
                                 await sock.sendMessage(targetUser, { text: `⚠️ لا توجد قنوات مسجلة حالياً.` });
                                 continue;
@@ -724,8 +903,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("ايقاف ") || cmd.startsWith("إيقاف ") || cmd.startsWith("وقف ")) {
-                            let chName = cmd.replace(/^(ايقاف|إيقاف|وقف)\s+/, "").trim();
+                        if (cmd.startsWith("فرمل ")) {
+                            await reactToCommand(msg, "pause");
+                            let chName = cmd.replace(/^فرمل\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 targetChannel.paused = true;
@@ -738,8 +918,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("منع تجاهل ") || cmd.startsWith("منع تجاهل رسايل ")) {
-                            let chName = cmd.replace(/^(منع تجاهل رسايل|منع تجاهل)\s+/, "").trim();
+                        if (cmd.startsWith("امنع ")) {
+                            await reactToCommand(msg, "noIgnore");
+                            let chName = cmd.replace(/^امنع\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 targetChannel.noIgnore = true;
@@ -751,8 +932,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("السماح بالتجاهل ") || cmd.startsWith("الغاء منع التجاهل ")) {
-                            let chName = cmd.replace(/^(السماح بالتجاهل|الغاء منع التجاهل)\s+/, "").trim();
+                        if (cmd.startsWith("اسمح ")) {
+                            await reactToCommand(msg, "allowIgnore");
+                            let chName = cmd.replace(/^اسمح\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 targetChannel.noIgnore = false;
@@ -764,8 +946,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("تشغيل ") || cmd.startsWith("تفعيل ")) {
-                            let chName = cmd.replace(/^(تشغيل|تفعيل)\s+/, "").trim();
+                        if (cmd.startsWith("شغل ")) {
+                            await reactToCommand(msg, "resume");
+                            let chName = cmd.replace(/^شغل\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 targetChannel.paused = false;
@@ -782,8 +965,9 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd.startsWith("هدف ") || cmd.startsWith("الهدف ")) {
-                            let parts = cmd.replace(/^(هدف|الهدف)\s+/, "").trim().split(/\s+/);
+                        if (cmd.startsWith("حد ")) {
+                            await reactToCommand(msg, "setLimit");
+                            let parts = cmd.replace(/^حد\s+/, "").trim().split(/\s+/);
                             let valStr = parts.pop();
                             let chName = parts.join(" ");
                             let limitVal = parseInt(valStr);
@@ -800,13 +984,14 @@ async function startBot() {
                                 let ignoreMsg = targetChannel.noIgnore ? "🛡️ (ميزة منع التجاهل مفعلة: آخر 10 رسائل فائتة)." : "✨ (تم تجاهل الرسائل الفائتة والبدء برصد الجديد).";
                                 await sock.sendMessage(targetUser, { text: `🎯 *تم تعيين الهدف الجديد بنجاح!*\n📌 القناة: *${targetChannel.name}*\n🎯 الهدف الجديد: *${limitVal}*\n🔥 العداد الحالي محفوظ: *${targetChannel.count}*\n⏳ المتبقي للهدف: *${rem}*\n${ignoreMsg}` });
                             } else {
-                                await sock.sendMessage(targetUser, { text: `⚠️ خطأ بالتنسيق. استخدم: \`هدف [اسم القناة] [الرقم]\`` });
+                                await sock.sendMessage(targetUser, { text: `⚠️ خطأ بالتنسيق. استخدم: \`حد [اسم القناة] [الرقم]\`` });
                             }
                             continue;
                         }
 
-                        if (cmd.startsWith("زيادة ") || cmd.startsWith("اضافه ")) {
-                            let parts = cmd.replace(/^(زيادة|اضافه)\s+/, "").trim().split(/\s+/);
+                        if (cmd.startsWith("رفع ")) {
+                            await reactToCommand(msg, "raise");
+                            let parts = cmd.replace(/^رفع\s+/, "").trim().split(/\s+/);
                             let valStr = parts.pop();
                             let chName = parts.join(" ");
                             let addVal = parseInt(valStr);
@@ -817,13 +1002,14 @@ async function startBot() {
                                 let limitText = targetChannel.maxLimit > 0 ? `\n⏳ المتبقي للهدف: *${Math.max(0, targetChannel.maxLimit - targetChannel.count)}*` : "";
                                 await sock.sendMessage(targetUser, { text: `📈 *تمت الزيادة!*\n📌 القناة: *${targetChannel.name}*\n🔥 العداد الحالي: *${targetChannel.count}*${limitText}` });
                             } else {
-                                await sock.sendMessage(targetUser, { text: `⚠️ خطأ بالتنسيق. استخدم: \`زيادة [اسم القناة] [الرقم]\`` });
+                                await sock.sendMessage(targetUser, { text: `⚠️ خطأ بالتنسيق. استخدم: \`رفع [اسم القناة] [الرقم]\`` });
                             }
                             continue;
                         }
 
-                        if (cmd.startsWith("خصم ") || cmd.startsWith("انقاص ")) {
-                            let parts = cmd.replace(/^(خصم|انقاص)\s+/, "").trim().split(/\s+/);
+                        if (cmd.startsWith("تنقيص ")) {
+                            await reactToCommand(msg, "lower");
+                            let parts = cmd.replace(/^تنقيص\s+/, "").trim().split(/\s+/);
                             let valStr = parts.pop();
                             let chName = parts.join(" ");
                             let subVal = parseInt(valStr);
@@ -834,13 +1020,14 @@ async function startBot() {
                                 let limitText = targetChannel.maxLimit > 0 ? `\n⏳ المتبقي للهدف: *${Math.max(0, targetChannel.maxLimit - targetChannel.count)}*` : "";
                                 await sock.sendMessage(targetUser, { text: `📉 *تم الخصم!*\n📌 القناة: *${targetChannel.name}*\n🔥 العداد الحالي: *${targetChannel.count}*${limitText}` });
                             } else {
-                                await sock.sendMessage(targetUser, { text: `⚠️ خطأ بالتنسيق. استخدم: \`خصم [اسم القناة] [الرقم]\`` });
+                                await sock.sendMessage(targetUser, { text: `⚠️ خطأ بالتنسيق. استخدم: \`تنقيص [اسم القناة] [الرقم]\`` });
                             }
                             continue;
                         }
 
-                        if (cmd.startsWith("تصفير ") || cmd.startsWith("صفر ")) {
-                            let chName = cmd.replace(/^(تصفير|صفر)\s+/, "").trim();
+                        if (cmd.startsWith("صفر ") && cmd !== "صفر ساعة") {
+                            await reactToCommand(msg, "zero");
+                            let chName = cmd.replace(/^صفر\s+/, "").trim();
                             let targetChannel = CHANNELS_CONFIG.find(c => nameMatches(c.name, chName));
                             if (targetChannel) {
                                 targetChannel.count = 0;
@@ -853,7 +1040,8 @@ async function startBot() {
                             continue;
                         }
 
-                        if (cmd === "إنعاش" || cmd === "انعاش" || cmd === "تحديث") {
+                        if (cmd === "جدد") {
+                            await reactToCommand(msg, "refresh");
                             loadChannels();
                             cleanSessionJunk();
                             await sock.sendMessage(targetUser, { text: "⚡ *تم تحديث البيانات وتنظيف المخلفات وإنعاش البوت بنجاح! إليك النسخ الاحتياطية:* " });
@@ -900,18 +1088,16 @@ async function startBot() {
                             continue;
                         }
                     }
-                } catch (e) {
-                    console.log("❌ خطأ داخل حلقة معالجة الرسائل الخاصة:", e);
-                }
+                } catch (_) {}
             }
         });
     } finally {
         setTimeout(() => {
             isStarting = false;
-        }, 2000);
+        }, 2500);
     }
 }
 
 app.get('/', (req, res) => res.send("BOT ONLINE"));
-app.listen(process.env.PORT || 3000, () => console.log(`Server Ready`));
+app.listen(process.env.PORT || 3000, () => {});
 startBot();
