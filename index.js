@@ -9,9 +9,9 @@ const CHANNELS_FILE = './channels.json';
 const AUTH_DIR = './auth_info';
 
 // رقم الجلسة (الذي يُربط به البوت ويُطلب له كود الاقتران)
-const SESSION_PHONE_NUMBER = "9647745129276";
+const SESSION_PHONE_NUMBER = "967774410169";
 // الرقم الذي يستلم الروابط (يستقبل الروابط والأوامر المرسلة من البوت مباشرة في الخاص)
-const TARGET_PHONE_NUMBER = "967772858609";
+const TARGET_PHONE_NUMBER = "967771939563";
 
 // إيموجيات مخصصة لكل أمر أساسي فقط (لا يتفاعل على غيرها)
 const CMD_REACTIONS = {
@@ -49,7 +49,16 @@ let sock = null;
 let isStarting = false;
 let isSendingQueue = false;
 let isPollingChannels = false;
+let RESPOND_TO_ALL = false;
 const REACT_QUEUE = [];
+
+function isBotOwnerMessage(msg, remoteJid) {
+    if (msg?.key?.fromMe) return true;
+    const senderDigits = String(remoteJid || '').replace(/[^0-9]/g, '');
+    const sessionDigits = String(SESSION_PHONE_NUMBER || '').replace(/[^0-9]/g, '');
+    const targetDigits = String(TARGET_PHONE_NUMBER || '').replace(/[^0-9]/g, '');
+    return Boolean(senderDigits && (senderDigits === sessionDigits || senderDigits === targetDigits));
+}
 
 function getFormattedDateTime(date = new Date()) {
     return date.toLocaleString('ar-YE', {
@@ -589,6 +598,24 @@ async function startBot() {
                     if (textMsg && !remoteJid.includes('@g.us') && !remoteJid.includes('@newsletter')) {
                         let cmd = textMsg.trim();
                         let targetUser = remoteJid;
+                        let isOwner = isBotOwnerMessage(msg, remoteJid);
+
+                        if (cmd === "تشغيل الكل") {
+                            if (!isOwner) continue;
+                            RESPOND_TO_ALL = true;
+                            await sock.sendMessage(targetUser, { text: "✅ *تم تفعيل الاستجابة لجميع الأرقام في الخاص.*" });
+                            continue;
+                        }
+
+                        if (cmd === "إيقاف الكل") {
+                            if (!isOwner) continue;
+                            RESPOND_TO_ALL = false;
+                            await sock.sendMessage(targetUser, { text: "🔒 *تم إيقاف الاستجابة للجميع، وسيستجيب البوت للمالك فقط.*" });
+                            continue;
+                        }
+
+                        if (!RESPOND_TO_ALL && !isOwner) continue;
+
                         let quotedMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
                         let quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || "";
                         let isReplyToBot = quotedText.length > 0;
