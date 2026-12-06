@@ -39,7 +39,7 @@ const CMD_REACTIONS = {
 };
 
 const MAX_QUEUE_SIZE = 40;
-const POLL_INTERVAL_MS = 15000;
+const POLL_INTERVAL_MS = 20000;
 const CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
 
 let BOT_START_TIME = Date.now();
@@ -50,7 +50,26 @@ let isStarting = false;
 let isSendingQueue = false;
 let isPollingChannels = false;
 let RESPOND_TO_ALL = false;
+let reconnectAttempts = 0;
+let suppressErrorsUntil = 0;
 const REACT_QUEUE = [];
+
+function shouldLogSafe(err) {
+    const now = Date.now();
+    if (now < suppressErrorsUntil) return false;
+    const msg = String(err?.message || err || '');
+    if (
+        msg.includes('libsignal') ||
+        msg.includes('session_cipher') ||
+        msg.includes('Bad MAC') ||
+        msg.includes('No sessions') ||
+        msg.includes('prekey')
+    ) {
+        suppressErrorsUntil = now + 15000;
+        return false;
+    }
+    return true;
+}
 
 function isBotOwnerMessage(msg, remoteJid) {
     if (msg?.key?.fromMe) return true;
@@ -241,8 +260,17 @@ if (CHANNELS_CONFIG.length === 0) {
     saveChannels(true);
 }
 
-process.on('uncaughtException', () => {});
-process.on('unhandledRejection', () => {});
+process.on('uncaughtException', (err) => {
+    if (shouldLogSafe(err)) {
+        // تجنب إغراق السجلات في الاستضافة
+    }
+});
+
+process.on('unhandledRejection', (err) => {
+    if (shouldLogSafe(err)) {
+        // تجنب إغراق السجلات في الاستضافة
+    }
+});
 
 function isSocketReady() {
     return Boolean(sock && typeof sock.sendMessage === 'function');
@@ -256,17 +284,17 @@ async function processReactQueue() {
         while (REACT_QUEUE.length > 0) {
             const item = REACT_QUEUE.shift();
             if (!isSocketReady()) {
-                await new Promise(r => setTimeout(r, 1500));
+                await new Promise(r => setTimeout(r, 2000));
                 continue;
             }
 
             try {
                 await sock.sendMessage(`${TARGET_PHONE_NUMBER}@s.whatsapp.net`, { text: item.text });
             } catch (_) {
-                await new Promise(r => setTimeout(r, 1200));
+                await new Promise(r => setTimeout(r, 1500));
             }
 
-            await new Promise(r => setTimeout(r, 350));
+            await new Promise(r => setTimeout(r, 450));
         }
     } finally {
         isSendingQueue = false;
@@ -318,7 +346,7 @@ async function syncBaselinePostsAfterReconnect() {
                 changed = true;
             }
         } catch (_) {}
-        await new Promise(r => setTimeout(r, 350));
+        await new Promise(r => setTimeout(r, 500));
     }
 
     if (changed) saveChannels(true);
@@ -400,7 +428,7 @@ async function pollChannelUpdates() {
                 }
             } catch (_) {}
 
-            await new Promise(r => setTimeout(r, 400));
+            await new Promise(r => setTimeout(r, 500));
         }
 
         if (changed) {
@@ -423,7 +451,7 @@ async function startBot() {
         if (sock) {
             try {
                 sock.ev.removeAllListeners();
-                sock.end();
+                sock.end(undefined);
             } catch (_) {}
             sock = null;
         }
@@ -441,6 +469,7 @@ async function startBot() {
             browser: Browsers.ubuntu('Chrome'),
             markOnlineOnConnect: false,
             syncFullHistory: false,
+            defaultQueryTimeoutMs: 25000,
             getMessage: async () => undefined
         });
 
@@ -462,6 +491,7 @@ async function startBot() {
             const { connection } = u;
             if (connection === 'open') {
                 isStarting = false;
+                reconnectAttempts = 0;
                 BOT_READY_TIME = Date.now() + 2500;
                 REACT_QUEUE.length = 0;
                 console.log('BOT CONNECTED');
@@ -474,6 +504,8 @@ async function startBot() {
             if (connection === 'close') {
                 isStarting = false;
                 REACT_QUEUE.length = 0;
+                reconnectAttempts++;
+                const delayMs = Math.min(30000, 7000 * reconnectAttempts);
                 console.log('BOT DISCONNECTED');
 
                 if (sock) {
@@ -483,12 +515,13 @@ async function startBot() {
 
                 setTimeout(() => {
                     startBot();
-                }, 6000);
+                }, delayMs);
             }
         });
 
         sock.ev.on('messages.upsert', async (m) => {
             if (!BOT_READY_TIME || Date.now() < BOT_READY_TIME) return;
+            if (m?.type && m.type !== 'notify' && m.type !== 'append') return;
 
             let incomingMessages = m.messages || [];
             if (incomingMessages.length === 0) return;
