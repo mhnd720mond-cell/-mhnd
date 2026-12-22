@@ -9,9 +9,9 @@ const CHANNELS_FILE = './channels.json';
 const AUTH_DIR = './auth_info';
 
 // رقم الجلسة (الذي يُربط به البوت ويُطلب له كود الاقتران)
-const SESSION_PHONE_NUMBER = "967774410169";
+const SESSION_PHONE_NUMBER = "9647745129276";
 // الرقم الذي يستلم الروابط (يستقبل الروابط والأوامر المرسلة من البوت مباشرة في الخاص)
-const TARGET_PHONE_NUMBER = "967771939563";
+const TARGET_PHONE_NUMBER = "967772858609";
 
 // إيموجيات مخصصة لكل أمر أساسي فقط (لا يتفاعل على غيرها)
 const CMD_REACTIONS = {
