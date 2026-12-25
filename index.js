@@ -1,4 +1,4 @@
-const { default: makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, Browsers, jidNormalizedUser } = require('@whiskeysockets/baileys');
+Const { default: makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, Browsers, jidNormalizedUser } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const express = require('express');
 const fs = require('fs');
@@ -23,9 +23,7 @@ const CMD_REACTIONS = {
     addChannel: "➕",   // زيد قناة
     delChannel: "🗑️",   // شيل قناة
     pause: "⏸️",        // فرمل
-    pauseAll: "⛔",     // فرمل الكل
     resume: "▶️",       // شغل
-    resumeAll: "🟢",    // تشغيل الكل
     setLimit: "🎯",     // حد
     noIgnore: "🔒",     // امنع
     allowIgnore: "🔓",  // اسمح
@@ -51,6 +49,7 @@ let sock = null;
 let isStarting = false;
 let isSendingQueue = false;
 let isPollingChannels = false;
+let RESPOND_TO_ALL = false;
 let reconnectAttempts = 0;
 let suppressErrorsUntil = 0;
 const REACT_QUEUE = [];
@@ -634,7 +633,21 @@ async function startBot() {
                         let targetUser = remoteJid;
                         let isOwner = isBotOwnerMessage(msg, remoteJid);
 
-                        if (!isOwner) continue;
+                        if (cmd === "تشغيل الكل") {
+                            if (!isOwner) continue;
+                            RESPOND_TO_ALL = true;
+                            await sock.sendMessage(targetUser, { text: "✅ *تم تفعيل الاستجابة لجميع الأرقام في الخاص.*" });
+                            continue;
+                        }
+
+                        if (cmd === "إيقاف الكل") {
+                            if (!isOwner) continue;
+                            RESPOND_TO_ALL = false;
+                            await sock.sendMessage(targetUser, { text: "🔒 *تم إيقاف الاستجابة للجميع، وسيستجيب البوت للمالك فقط.*" });
+                            continue;
+                        }
+
+                        if (!RESPOND_TO_ALL && !isOwner) continue;
 
                         let quotedMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
                         let quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || "";
@@ -927,7 +940,7 @@ async function startBot() {
 
                         if (cmd === "مساعدة") {
                             await reactToCommand(msg, "help");
-                            await sock.sendMessage(targetUser, { text: "👋 *الأوامر المتاحة:*\n- ساعة (لمعرفة ساعات وأيام العمل الحالية)\n- صفر ساعة (لتصفير عداد الساعات)\n- ايموجي [اسم القناة]\n- رمز [اسم القناة]\n- شيل ايموجي [اسم القناة]\n- حول [اسم القناة]\n- فك تحويل [اسم القناة]\n- رصد\n- زيد قناة\n- شيل قناة\n- فرمل [اسم القناة]\n- فرمل الكل\n- شغل [اسم القناة]\n- تشغيل الكل\n- حد [اسم القناة] [الرقم]\n- امنع [اسم القناة]\n- اسمح [اسم القناة]\n- رفع [اسم القناة] [الرقم]\n- تنقيص [اسم القناة] [الرقم]\n- صفر [اسم القناة]\n- تصفير الكل" });
+                            await sock.sendMessage(targetUser, { text: "👋 *الأوامر المتاحة:*\n- ساعة (لمعرفة ساعات وأيام العمل الحالية)\n- صفر ساعة (لتصفير عداد الساعات)\n- ايموجي [اسم القناة]\n- رمز [اسم القناة]\n- شيل ايموجي [اسم القناة]\n- حول [اسم القناة]\n- فك تحويل [اسم القناة]\n- رصد\n- زيد قناة\n- شيل قناة\n- فرمل [اسم القناة]\n- شغل [اسم القناة]\n- حد [اسم القناة] [الرقم]\n- امنع [اسم القناة]\n- اسمح [اسم القناة]\n- رفع [اسم القناة] [الرقم]\n- تنقيص [اسم القناة] [الرقم]\n- صفر [اسم القناة]\n- تصفير الكل" });
                             continue;
                         }
 
@@ -947,29 +960,6 @@ async function startBot() {
                             USER_STATE[targetUser] = "WAITING_DELETE";
                             let channelList = CHANNELS_CONFIG.map((c, i) => `${i + 1}️⃣ *${c.name}*`).join('\n');
                             await sock.sendMessage(targetUser, { text: `🗑️ *حذف قناة*\n\nرد على هذه الرسالة برقم أو اسم القناة للحذف:\n\n${channelList}` });
-                            continue;
-                        }
-
-                        if (cmd === "فرمل الكل") {
-                            await reactToCommand(msg, "pauseAll");
-                            for (let ch of CHANNELS_CONFIG) {
-                                ch.paused = true;
-                                ch.status = "موقوفة يدوياً";
-                            }
-                            saveChannels(true);
-                            await sock.sendMessage(targetUser, { text: `⛔ *تم إيقاف مراقبة جميع القنوات (${CHANNELS_CONFIG.length}) بنجاح!*` });
-                            continue;
-                        }
-
-                        if (cmd === "تشغيل الكل") {
-                            await reactToCommand(msg, "resumeAll");
-                            for (let ch of CHANNELS_CONFIG) {
-                                ch.paused = false;
-                                ch.status = "نشطة";
-                                ch._skipOld = !ch.noIgnore;
-                            }
-                            saveChannels(true);
-                            await sock.sendMessage(targetUser, { text: `🟢 *تم تفعيل ومراقبة جميع القنوات (${CHANNELS_CONFIG.length}) بنجاح!*` });
                             continue;
                         }
 
